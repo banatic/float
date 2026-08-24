@@ -10,6 +10,9 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -40,6 +43,23 @@ static HOTKEY_MODS: AtomicU8 = AtomicU8::new(0);
 /// keydown을 삼켰으면 짝이 되는 keyup도 삼켜야 한다.
 /// (그때는 이미 수식키가 떼어져 있을 수 있어서 조합 검사로는 못 잡는다.)
 static SWALLOWED_KEYDOWN: AtomicBool = AtomicBool::new(false);
+
+/// 마지막으로 삼킨 keydown의 시각(`KBDLLHOOKSTRUCT::time`, 밀리초).
+/// 자동 반복과 "새로 누름"을 구분하는 데 쓴다.
+static LAST_KEYDOWN_MS: AtomicU32 = AtomicU32::new(0);
+
+/// 훅이 직접 따라가는 수식키 상태.
+///
+/// `GetAsyncKeyState`는 물리 키보드 기준이라 키 리매퍼나 원격 입력이 보낸 수식키를
+/// 놓칠 때가 있다. 훅으로 흘러온 이벤트를 그대로 세어 두고 보조 판정에 쓴다.
+static TRACKED_MODS: AtomicU8 = AtomicU8::new(0);
+
+/// 이 간격(밀리초) 안에 다시 들어온 같은 키의 keydown은 자동 반복으로 본다.
+///
+/// 자동 반복은 보통 30~40ms 간격이라 넉넉히 덮이고, 사람이 의도적으로 두 번 누르는
+/// 간격보다는 짧다. 이 값이 있어야 keyup을 놓쳐 빗장이 걸린 채로 남아도
+/// 다음 입력이 되살아난다.
+const REPEAT_WINDOW_MS: u32 = 400;
 
 static TRIGGER_TX: OnceLock<Sender<()>> = OnceLock::new();
 
@@ -120,6 +140,8 @@ fn token_to_vk(token: &str) -> Option<u32> {
 pub fn set_hotkey(hotkey: Hotkey) {
     HOTKEY_VK.store(hotkey.vk, Ordering::Relaxed);
     HOTKEY_MODS.store(hotkey.mods, Ordering::Relaxed);
+    // 조합이 바뀌면 이전 키에 걸어 둔 빗장은 의미가 없다. 남겨 두면 다음 입력이 씹힌다.
+    SWALLOWED_KEYDOWN.store(false, Ordering::Relaxed);
 }
 
 fn key_down(vk: VIRTUAL_KEY) -> bool {
@@ -142,6 +164,33 @@ fn current_mods() -> u8 {
         mods |= MOD_SHIFT;
     }
     mods
+}
+
+/// 훅으로 지나가는 수식키 keydown/keyup을 그대로 따라간다.
+///
+/// 좌/우 키를 따로 세지 않고 한 비트로 합친다. 한쪽을 뗐는데 다른 쪽이 눌려 있으면
+/// 비트가 일찍 꺼질 수 있지만, 판정은 `GetAsyncKeyState` 쪽과 둘 중 하나만 맞으면
+/// 되므로 실제로 문제가 되지 않는다.
+fn track_modifier(vk: u32, down: bool) {
+    let bit = match vk {
+        0x5B | 0x5C => MOD_WIN,           // VK_LWIN / VK_RWIN
+        0x11 | 0xA2 | 0xA3 => MOD_CTRL,   // VK_CONTROL / VK_LCONTROL / VK_RCONTROL
+        0x12 | 0xA4 | 0xA5 => MOD_ALT,    // VK_MENU / VK_LMENU / VK_RMENU
+        0x10 | 0xA0 | 0xA1 => MOD_SHIFT,  // VK_SHIFT / VK_LSHIFT / VK_RSHIFT
+        _ => return,
+    };
+    let mods = TRACKED_MODS.load(Ordering::Relaxed);
+    let next = if down { mods | bit } else { mods & !bit };
+    TRACKED_MODS.store(next, Ordering::Relaxed);
+}
+
+/// 지금 눌린 수식키가 핫키 조합과 정확히 일치하는지.
+///
+/// 두 출처 중 하나만 맞아도 통과시킨다. 어느 쪽도 단독으로는 완전하지 않기 때문이다 —
+/// `GetAsyncKeyState`는 합성 입력을 놓치고, 훅 추적은 훅을 걸기 전부터 눌려 있던
+/// 키를 모른다.
+fn mods_match(wanted: u8) -> bool {
+    current_mods() == wanted || TRACKED_MODS.load(Ordering::Relaxed) == wanted
 }
 
 /// 아무 기능도 없는 가상 키(0xE8, 미할당)를 흘려보내 Win 조합을 "사용됨"으로 표시한다.
@@ -189,10 +238,33 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let is_up = message == WM_KEYUP || message == WM_SYSKEYUP;
     let target_vk = HOTKEY_VK.load(Ordering::Relaxed);
 
+    if is_down || is_up {
+        track_modifier(kb.vkCode, is_down);
+    }
+
+    // 삼킨 keydown의 짝 keyup을 놓치는 일이 실제로 있다 — 훅 콜백이
+    // LowLevelHooksTimeout을 넘겨 그 이벤트만 건너뛰거나, 잠금 화면·UAC 같은
+    // 보안 데스크톱으로 전환되거나, 오버레이가 뜨는 사이 세션이 바뀔 때다.
+    // 그러면 빗장이 걸린 채로 남아 다음 입력이 통째로 무시되고,
+    // 사용자에게는 "두 번 눌러야 한 번 먹는" 증상으로 보인다.
+    // 키가 실제로 떼어져 있고 반복 간격도 지났으면 여기서 풀어 준다.
+    if SWALLOWED_KEYDOWN.load(Ordering::Relaxed)
+        && kb.time.wrapping_sub(LAST_KEYDOWN_MS.load(Ordering::Relaxed)) > REPEAT_WINDOW_MS
+        && !key_down(VIRTUAL_KEY(target_vk as u16))
+    {
+        SWALLOWED_KEYDOWN.store(false, Ordering::Relaxed);
+    }
+
     if target_vk != 0 && kb.vkCode == target_vk {
-        if is_down && current_mods() == HOTKEY_MODS.load(Ordering::Relaxed) {
-            // 키를 누르고 있으면 keydown이 반복해서 오므로, 첫 번째만 트리거한다.
-            if !SWALLOWED_KEYDOWN.swap(true, Ordering::Relaxed) {
+        if is_down && mods_match(HOTKEY_MODS.load(Ordering::Relaxed)) {
+            let now = kb.time;
+            let was_held = SWALLOWED_KEYDOWN.swap(true, Ordering::Relaxed);
+            let previous = LAST_KEYDOWN_MS.swap(now, Ordering::Relaxed);
+            // 키를 누르고 있으면 keydown이 반복해서 오므로 반복분은 흘려보낸다.
+            // 빗장만 보고 판단하면 위 상태가 남아 있을 때 멀쩡한 입력까지 버리게 되므로,
+            // 시간 간격까지 함께 본다.
+            let auto_repeat = was_held && now.wrapping_sub(previous) < REPEAT_WINDOW_MS;
+            if !auto_repeat {
                 mark_modifier_chord_used();
                 if let Some(tx) = TRIGGER_TX.get() {
                     // 훅 안에서는 절대 블로킹하면 안 된다. 보내고 바로 빠져나간다.
@@ -239,8 +311,17 @@ pub fn spawn(initial: Hotkey, tx: Sender<()>) {
             }
         };
 
+        // 저수준 훅 콜백이 LowLevelHooksTimeout(기본 300ms) 안에 돌아오지 못하면
+        // Windows가 그 이벤트에 대해 훅을 건너뛴다 — 키가 씹히는 직접적인 원인이다.
+        // 이 스레드는 훅 콜백 말고는 하는 일이 없으니 우선순위를 올려 둔다.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            // 0은 WM_QUIT, -1은 오류. `as_bool()`은 -1도 참으로 보기 때문에 직접 비교한다.
+            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

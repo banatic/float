@@ -5,13 +5,12 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::menu::{ContextMenu, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::capture;
 use crate::clipboard;
 use crate::settings::SettingsState;
+use crate::window_effects;
 
 /// 창 하나가 들고 있는 캡처 데이터. 원본 PNG만 보관하고,
 /// 클립보드/저장이 필요할 때만 디코딩한다(메모리 절약).
@@ -78,7 +77,7 @@ pub fn create(
         },
     );
 
-    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("float.html".into()))
+    let window = match WebviewWindowBuilder::new(app, &label, WebviewUrl::App("float.html".into()))
         .title("float")
         .decorations(false)
         .transparent(true)
@@ -88,23 +87,66 @@ pub fn create(
         .resizable(true)
         .visible(false)
         .build()
-        .map_err(|e| format!("float 창 생성 실패: {e}"))?;
+    {
+        Ok(window) => window,
+        Err(e) => {
+            // 창이 없으면 Destroyed 이벤트도 없어서 이 항목은 영영 정리되지 않는다.
+            app.state::<FloatState>()
+                .0
+                .lock()
+                .unwrap()
+                .windows
+                .remove(&label);
+            return Err(format!("float 창 생성 실패: {e}"));
+        }
+    };
 
     // 빌더의 inner_size/position은 논리 픽셀이라 DPI에 따라 어긋난다.
     // 캡처는 물리 픽셀이므로 물리 단위로 다시 지정해 1:1로 맞춘다.
     // 창은 그림자 여백만큼 크고, 위치는 그만큼 당겨서 이미지가 원래 자리에 오게 한다.
     let pad = SHADOW_PAD;
-    window
-        .set_size(PhysicalSize::new(width + pad * 2, height + pad * 2))
-        .map_err(|e| format!("float 창 크기 설정 실패: {e}"))?;
-    window
-        .set_position(PhysicalPosition::new(x - pad as i32, y - pad as i32))
-        .map_err(|e| format!("float 창 위치 설정 실패: {e}"))?;
+    let outer_width = width + pad * 2;
+    let outer_height = height + pad * 2;
+    let (x, y) = clamp_into_virtual_screen(x - pad as i32, y - pad as i32, outer_width, outer_height);
+
+    // 배치가 실패해도 창은 반드시 띄운다. 여기서 `?`로 빠져나가면 보이지도 않고
+    // 닫히지도 않는 빈 창만 남아, 사용자에게는 "캡처했는데 핀이 안 뜬다"로 보인다.
+    window_effects::place_physical(&window, x, y, outer_width, outer_height);
+
     window
         .show()
         .map_err(|e| format!("float 창 표시 실패: {e}"))?;
 
     Ok(())
+}
+
+/// 핀이 가상 화면 밖으로 나가면 화면 어디에도 보이지 않는다.
+/// 좌표 계산이 어긋났거나 캡처 뒤에 모니터 구성이 바뀌었더라도 최소한
+/// 화면 안에 걸치도록 당겨 둔다.
+fn clamp_into_virtual_screen(x: i32, y: i32, width: u32, height: u32) -> (i32, i32) {
+    clamp_into_rect(x, y, width, height, capture::virtual_screen_rect())
+}
+
+/// `clamp_into_virtual_screen`의 순수 함수 부분. `screen`은 `(x, y, width, height)`.
+fn clamp_into_rect(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    screen: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (origin_x, origin_y, screen_width, screen_height) = screen;
+    if screen_width <= 0 || screen_height <= 0 {
+        return (x, y);
+    }
+
+    // 창이 화면보다 크면 하한이 상한보다 커진다. `clamp`는 그때 패닉이므로 순서를 맞춘다.
+    let max_x = origin_x + screen_width - width as i32;
+    let max_y = origin_y + screen_height - height as i32;
+    (
+        x.clamp(origin_x.min(max_x), origin_x.max(max_x)),
+        y.clamp(origin_y.min(max_y), origin_y.max(max_y)),
+    )
 }
 
 #[tauri::command]
@@ -308,4 +350,31 @@ pub fn current_defaults(app: &AppHandle) -> (f64, bool) {
     let state = app.state::<SettingsState>();
     let settings = state.0.lock().unwrap();
     (settings.default_opacity, settings.auto_copy_to_clipboard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_into_rect;
+
+    /// 왼쪽에 모니터가 하나 더 있는 배치.
+    const SCREEN: (i32, i32, i32, i32) = (-1920, 0, 5760, 2160);
+
+    #[test]
+    fn leaves_windows_that_already_fit_alone() {
+        assert_eq!(clamp_into_rect(100, 100, 400, 300, SCREEN), (100, 100));
+        assert_eq!(clamp_into_rect(-1920, 0, 400, 300, SCREEN), (-1920, 0));
+    }
+
+    #[test]
+    fn pulls_offscreen_windows_back_in() {
+        // 좌표가 어긋나 화면 밖으로 나간 핀은 보이지 않는다. 안으로 당겨 온다.
+        assert_eq!(clamp_into_rect(-9000, -9000, 400, 300, SCREEN), (-1920, 0));
+        assert_eq!(clamp_into_rect(9000, 9000, 400, 300, SCREEN), (3440, 1860));
+    }
+
+    #[test]
+    fn handles_windows_larger_than_the_screen() {
+        // 상한이 하한보다 작아지는 경우. clamp가 패닉하지 않아야 한다.
+        assert_eq!(clamp_into_rect(0, 0, 9000, 9000, SCREEN), (-1920, 0));
+    }
 }

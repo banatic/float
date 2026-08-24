@@ -2,11 +2,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 /** CSS 픽셀 좌표. 화면에 뿌릴 때 그대로 쓴다. */
 type Point = { x: number; y: number };
 
 type Rect = { left: number; top: number; width: number; height: number };
+
+/** 오버레이 창의 실제 물리 위치와 CSS→물리 배율. */
+type Geometry = { x: number; y: number; scaleX: number; scaleY: number };
+
+const appWindow = getCurrentWindow();
 
 function toRect(a: Point, b: Point): Rect {
   return {
@@ -20,9 +26,44 @@ function toRect(a: Point, b: Point): Rect {
 /** 선택을 확정하기에 너무 작은 드래그(사실상 클릭)를 걸러내는 기준. CSS 픽셀. */
 const MIN_DRAG = 3;
 
+/**
+ * 창의 실제 물리 사각형을 읽어 CSS 좌표를 데스크톱 물리 좌표로 옮기는 변환을 만든다.
+ *
+ * `devicePixelRatio`만 믿으면 안 된다. 배율이 다른 모니터가 섞여 있으면 Windows가
+ * `WM_DPICHANGED`로 오버레이 창 크기를 다시 잡아 버려서, 창이 가상 화면과 1:1로
+ * 겹쳐 있다는 가정이 깨진다 — 엉뚱한 영역이 잘려 나오던 원인이다.
+ * 창의 실제 위치·크기를 매번 읽으면 그 가정 자체가 필요 없다.
+ */
+async function measure(): Promise<Geometry> {
+  const [position, size] = await Promise.all([
+    appWindow.innerPosition(),
+    appWindow.innerSize(),
+  ]);
+
+  // visualViewport는 소수점까지 준다. 정수로 반올림된 clientWidth보다 배율이 정확하다.
+  const viewport = window.visualViewport;
+  const cssWidth = viewport?.width || document.documentElement.clientWidth;
+  const cssHeight = viewport?.height || document.documentElement.clientHeight;
+  const fallback = window.devicePixelRatio || 1;
+
+  return {
+    x: position.x,
+    y: position.y,
+    scaleX: cssWidth > 0 ? size.width / cssWidth : fallback,
+    scaleY: cssHeight > 0 ? size.height / cssHeight : fallback,
+  };
+}
+
 function Overlay() {
   const [anchor, setAnchor] = useState<Point | null>(null);
   const [cursor, setCursor] = useState<Point | null>(null);
+  // 실시간 표시(몇 × 몇)에만 쓰는 값. 확정할 때는 그 순간 다시 잰다.
+  const [geometry, setGeometry] = useState<Geometry>({
+    x: 0,
+    y: 0,
+    scaleX: window.devicePixelRatio || 1,
+    scaleY: window.devicePixelRatio || 1,
+  });
   // 확정/취소를 두 번 보내지 않도록 하는 빗장.
   const settled = useRef(false);
 
@@ -30,6 +71,7 @@ function Overlay() {
     setAnchor(null);
     setCursor(null);
     settled.current = false;
+    void measure().then(setGeometry);
   }, []);
 
   const cancel = useCallback(() => {
@@ -38,18 +80,25 @@ function Overlay() {
     void invoke("overlay_cancel");
   }, []);
 
-  const confirm = useCallback((rect: Rect) => {
+  const confirm = useCallback(async (rect: Rect) => {
     if (settled.current) return;
     settled.current = true;
-    // 백엔드의 스냅샷은 물리 픽셀이고 오버레이는 가상 화면과 정확히 겹쳐 있으므로,
-    // CSS 좌표에 devicePixelRatio만 곱하면 스냅샷 이미지 좌표가 된다.
-    const dpr = window.devicePixelRatio || 1;
-    void invoke("overlay_confirm", {
-      x: Math.round(rect.left * dpr),
-      y: Math.round(rect.top * dpr),
-      width: Math.round(rect.width * dpr),
-      height: Math.round(rect.height * dpr),
-    }).catch((e) => console.error("[float] 확정 실패:", e));
+    try {
+      // 창 기준 CSS 좌표 → 데스크톱 기준 물리 좌표.
+      // 백엔드는 스냅샷 원점만 빼면 되므로 오버레이가 어디에 어떻게 놓였든 상관없다.
+      const { x, y, scaleX, scaleY } = await measure();
+      await invoke("overlay_confirm", {
+        x: Math.round(x + rect.left * scaleX),
+        y: Math.round(y + rect.top * scaleY),
+        width: Math.round(rect.width * scaleX),
+        height: Math.round(rect.height * scaleY),
+      });
+    } catch (e) {
+      console.error("[float] 확정 실패:", e);
+      // 실패해도 오버레이는 이미 백엔드에서 숨겨졌다. 빗장을 풀어 다음 트리거를 살린다.
+      settled.current = false;
+      void invoke("overlay_cancel");
+    }
   }, []);
 
   // 오버레이 창은 재사용되므로 다시 보여질 때마다 이전 선택을 지운다.
@@ -59,6 +108,14 @@ function Overlay() {
       void unlisten.then((f) => f());
     };
   }, [reset]);
+
+  // 모니터 구성이 바뀌면 창 크기와 배율이 함께 바뀐다.
+  useEffect(() => {
+    const onResize = () => void measure().then(setGeometry);
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -94,11 +151,10 @@ function Overlay() {
       cancel();
       return;
     }
-    confirm(rect);
+    void confirm(rect);
   };
 
   const rect = anchor && cursor ? toRect(anchor, cursor) : null;
-  const dpr = window.devicePixelRatio || 1;
 
   return (
     <div
@@ -126,7 +182,7 @@ function Overlay() {
             cursor: "crosshair",
           }}
         >
-          <Readout rect={rect} dpr={dpr} />
+          <Readout rect={rect} geometry={geometry} />
         </div>
       ) : (
         <div
@@ -144,11 +200,12 @@ function Overlay() {
 }
 
 /** 선택 중 실시간 좌표/크기. 물리 픽셀로 보여준다(실제 저장될 크기와 같다). */
-function Readout({ rect, dpr }: { rect: Rect; dpr: number }) {
-  const w = Math.round(rect.width * dpr);
-  const h = Math.round(rect.height * dpr);
-  const x = Math.round(rect.left * dpr);
-  const y = Math.round(rect.top * dpr);
+function Readout({ rect, geometry }: { rect: Rect; geometry: Geometry }) {
+  const w = Math.round(rect.width * geometry.scaleX);
+  const h = Math.round(rect.height * geometry.scaleY);
+  // 데스크톱 좌표로 보여준다. 왼쪽/위쪽에 모니터가 더 있으면 음수가 될 수 있다.
+  const x = Math.round(geometry.x + rect.left * geometry.scaleX);
+  const y = Math.round(geometry.y + rect.top * geometry.scaleY);
 
   // 선택 영역이 화면 위쪽에 붙으면 라벨을 안쪽으로 내린다.
   const above = rect.top > 28;

@@ -29,6 +29,9 @@ const DRAG_THRESHOLD = 3;
 const MIN_IMAGE = 24;
 const OPACITY_STEP = 0.05;
 const MIN_OPACITY = 0.1;
+/** `float_init` 재시도 횟수와 간격. 창은 등록 직후에 만들어지므로 보통 첫 번에 끝난다. */
+const INIT_ATTEMPTS = 3;
+const INIT_RETRY_MS = 120;
 
 /** 물리 픽셀 여백을 CSS 픽셀로. 모니터 배율이 달라도 여백의 물리적 크기는 같다. */
 function useCssPad(pad: number) {
@@ -48,13 +51,33 @@ function Float() {
   const opacityRef = useRef(1);
 
   useEffect(() => {
-    invoke<FloatPayload>("float_init", { label })
-      .then((payload) => {
-        setData(payload);
-        setOpacity(payload.opacity);
-        opacityRef.current = payload.opacity;
-      })
-      .catch((e) => console.error("[float] 초기화 실패:", e));
+    let cancelled = false;
+
+    // 초기화가 실패하면 아무것도 그리지 않는데, 창은 이미 투명하고 테두리도 없어서
+    // "캡처했는데 핀이 안 뜬다"로만 보인다. 몇 번 다시 시도해 보고,
+    // 그래도 안 되면 유령 창을 남기지 않도록 닫는다.
+    const load = async () => {
+      for (let attempt = 0; attempt < INIT_ATTEMPTS; attempt += 1) {
+        try {
+          const payload = await invoke<FloatPayload>("float_init", { label });
+          if (cancelled) return;
+          setData(payload);
+          setOpacity(payload.opacity);
+          opacityRef.current = payload.opacity;
+          return;
+        } catch (e) {
+          console.error(`[float] 초기화 실패 (${attempt + 1}/${INIT_ATTEMPTS}):`, e);
+          await new Promise((resolve) => setTimeout(resolve, INIT_RETRY_MS));
+          if (cancelled) return;
+        }
+      }
+      void appWindow.close();
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const resetSize = useCallback(async () => {
