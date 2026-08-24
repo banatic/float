@@ -48,12 +48,6 @@ static SWALLOWED_KEYDOWN: AtomicBool = AtomicBool::new(false);
 /// 자동 반복과 "새로 누름"을 구분하는 데 쓴다.
 static LAST_KEYDOWN_MS: AtomicU32 = AtomicU32::new(0);
 
-/// 훅이 직접 따라가는 수식키 상태.
-///
-/// `GetAsyncKeyState`는 물리 키보드 기준이라 키 리매퍼나 원격 입력이 보낸 수식키를
-/// 놓칠 때가 있다. 훅으로 흘러온 이벤트를 그대로 세어 두고 보조 판정에 쓴다.
-static TRACKED_MODS: AtomicU8 = AtomicU8::new(0);
-
 /// 이 간격(밀리초) 안에 다시 들어온 같은 키의 keydown은 자동 반복으로 본다.
 ///
 /// 자동 반복은 보통 30~40ms 간격이라 넉넉히 덮이고, 사람이 의도적으로 두 번 누르는
@@ -166,33 +160,6 @@ fn current_mods() -> u8 {
     mods
 }
 
-/// 훅으로 지나가는 수식키 keydown/keyup을 그대로 따라간다.
-///
-/// 좌/우 키를 따로 세지 않고 한 비트로 합친다. 한쪽을 뗐는데 다른 쪽이 눌려 있으면
-/// 비트가 일찍 꺼질 수 있지만, 판정은 `GetAsyncKeyState` 쪽과 둘 중 하나만 맞으면
-/// 되므로 실제로 문제가 되지 않는다.
-fn track_modifier(vk: u32, down: bool) {
-    let bit = match vk {
-        0x5B | 0x5C => MOD_WIN,           // VK_LWIN / VK_RWIN
-        0x11 | 0xA2 | 0xA3 => MOD_CTRL,   // VK_CONTROL / VK_LCONTROL / VK_RCONTROL
-        0x12 | 0xA4 | 0xA5 => MOD_ALT,    // VK_MENU / VK_LMENU / VK_RMENU
-        0x10 | 0xA0 | 0xA1 => MOD_SHIFT,  // VK_SHIFT / VK_LSHIFT / VK_RSHIFT
-        _ => return,
-    };
-    let mods = TRACKED_MODS.load(Ordering::Relaxed);
-    let next = if down { mods | bit } else { mods & !bit };
-    TRACKED_MODS.store(next, Ordering::Relaxed);
-}
-
-/// 지금 눌린 수식키가 핫키 조합과 정확히 일치하는지.
-///
-/// 두 출처 중 하나만 맞아도 통과시킨다. 어느 쪽도 단독으로는 완전하지 않기 때문이다 —
-/// `GetAsyncKeyState`는 합성 입력을 놓치고, 훅 추적은 훅을 걸기 전부터 눌려 있던
-/// 키를 모른다.
-fn mods_match(wanted: u8) -> bool {
-    current_mods() == wanted || TRACKED_MODS.load(Ordering::Relaxed) == wanted
-}
-
 /// 아무 기능도 없는 가상 키(0xE8, 미할당)를 흘려보내 Win 조합을 "사용됨"으로 표시한다.
 ///
 /// Win을 누른 채 S를 삼켜 버리면 셸 입장에서는 Win을 단독으로 눌렀다 뗀 것처럼 보여
@@ -238,10 +205,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let is_up = message == WM_KEYUP || message == WM_SYSKEYUP;
     let target_vk = HOTKEY_VK.load(Ordering::Relaxed);
 
-    if is_down || is_up {
-        track_modifier(kb.vkCode, is_down);
-    }
-
     // 삼킨 keydown의 짝 keyup을 놓치는 일이 실제로 있다 — 훅 콜백이
     // LowLevelHooksTimeout을 넘겨 그 이벤트만 건너뛰거나, 잠금 화면·UAC 같은
     // 보안 데스크톱으로 전환되거나, 오버레이가 뜨는 사이 세션이 바뀔 때다.
@@ -256,7 +219,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     if target_vk != 0 && kb.vkCode == target_vk {
-        if is_down && mods_match(HOTKEY_MODS.load(Ordering::Relaxed)) {
+        // 수식키 판정은 `GetAsyncKeyState` 하나만 믿는다.
+        //
+        // 훅이 본 이벤트로 수식키 상태를 따로 세어 두고 "둘 중 하나만 맞으면 통과"로
+        // 느슨하게 판정한 적이 있는데, 그게 훨씬 나쁜 버그였다. 훅은 수식키 keyup도
+        // 놓칠 수 있고(특히 캡처 직후 — 시스템이 제일 바쁜 순간에 사용자가 키를 뗀다),
+        // 그러면 추적값이 WIN|SHIFT에 고정된 채로 남아 **맨 `S`만 눌러도** 캡처가 떴다.
+        // 합성 입력도 `GetAsyncKeyState`에 반영되므로 그 폴백은 애초에 얻는 것도 없었다.
+        if is_down && current_mods() == HOTKEY_MODS.load(Ordering::Relaxed) {
             let now = kb.time;
             let was_held = SWALLOWED_KEYDOWN.swap(true, Ordering::Relaxed);
             let previous = LAST_KEYDOWN_MS.swap(now, Ordering::Relaxed);
