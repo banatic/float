@@ -1,0 +1,322 @@
+/*
+ * float 설정 창 — 아크릴 위에 올라가는 무채색 글래스 UI.
+ *
+ * 색은 쓰지 않는다. 위계는 전부 "흰색의 투명도"로만 만든다.
+ * 창 뒤 블러는 DWM 아크릴이 처리하므로 여기서 backdrop-filter를 쓰지 않는다
+ * (투명 창에서는 웹뷰 내부만 흐려져서 효과가 없다).
+ */
+
+:root {
+  --text: rgba(255, 255, 255, 0.92);
+  --text-dim: rgba(255, 255, 255, 0.44);
+  --text-faint: rgba(255, 255, 255, 0.28);
+
+  --surface: rgba(255, 255, 255, 0.045);
+  --surface-hover: rgba(255, 255, 255, 0.08);
+  --line: rgba(255, 255, 255, 0.08);
+  --edge: rgba(255, 255, 255, 0.13);
+
+  --radius: 12px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+.glass {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  /* 위쪽이 살짝 밝은 그라데이션 — 유리에 빛이 닿는 느낌을 낸다. */
+  background: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.07) 0%,
+    rgba(255, 255, 255, 0.02) 45%,
+    rgba(255, 255, 255, 0.035) 100%
+  );
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  color: var(--text);
+  font: 13.5px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  overflow: hidden;
+}
+
+/* ── 타이틀바 ─────────────────────────────── */
+
+.titlebar {
+  flex: 0 0 auto;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: var(--text);
+  /* 드래그 영역 위의 텍스트가 선택되지 않도록 */
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
+
+.close {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.close:active {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* ── 본문 ─────────────────────────────────── */
+
+.body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 18px 16px 16px;
+}
+.body::-webkit-scrollbar {
+  width: 8px;
+}
+.body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+}
+.body::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.section-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  margin: 0 0 7px 4px;
+}
+.section + .section-label {
+  margin-top: 18px;
+}
+
+.section {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 13px;
+  min-height: 46px;
+}
+.row + .row {
+  border-top: 1px solid var(--line);
+}
+
+.row-label {
+  min-width: 0;
+}
+.row-title {
+  font-size: 13px;
+  color: var(--text);
+}
+.row-hint {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+.row-control {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* ── 컨트롤 ───────────────────────────────── */
+
+.hotkey {
+  min-width: 132px;
+  padding: 6px 12px;
+  font: 500 12.5px/1 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  text-align: center;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+.hotkey:hover {
+  background: var(--surface-hover);
+}
+.hotkey[data-recording="true"] {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.5);
+  color: #fff;
+}
+
+.select {
+  min-width: 132px;
+  padding: 6px 10px;
+  font: 12.5px "Segoe UI", system-ui, sans-serif;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  cursor: pointer;
+  appearance: none;
+  /* 무채색 셰브론 */
+  background-image: linear-gradient(45deg, transparent 50%, rgba(255, 255, 255, 0.5) 50%),
+    linear-gradient(135deg, rgba(255, 255, 255, 0.5) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 12px, calc(100% - 10px) 12px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+.select:hover {
+  background-color: var(--surface-hover);
+}
+/* 드롭다운 목록은 네이티브라 어두운 배경을 직접 지정해야 읽힌다. */
+.select option {
+  background: #1e1e1e;
+  color: #eee;
+}
+
+.toggle {
+  position: relative;
+  width: 40px;
+  height: 23px;
+  flex: 0 0 auto;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.toggle[aria-checked="true"] {
+  background: rgba(255, 255, 255, 0.85);
+  border-color: transparent;
+}
+.toggle::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.55);
+  transition: left 0.15s, background 0.15s;
+}
+.toggle[aria-checked="true"]::after {
+  left: 20px;
+  /* 켜졌을 때 손잡이는 어둡게 — 대비만으로 상태를 드러낸다. */
+  background: #1a1a1a;
+}
+
+.slider {
+  width: 116px;
+  height: 18px;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+.slider::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.16);
+}
+.slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  transition: transform 0.1s;
+}
+.slider:hover::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+.slider:active::-webkit-slider-thumb {
+  transform: scale(0.96);
+}
+
+.value {
+  min-width: 34px;
+  text-align: right;
+  font: 500 12px/1 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 푸터 ─────────────────────────────────── */
+
+.footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.button {
+  padding: 7px 14px;
+  font: 12.5px "Segoe UI", system-ui, sans-serif;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.button:hover {
+  background: var(--surface-hover);
+}
+.button:active {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.saved {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+.saved[data-on="true"] {
+  opacity: 1;
+}
+
+.error {
+  padding: 9px 12px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.07);
+  /* 색 대신 왼쪽 굵은 선으로 경고임을 표시한다. */
+  border: 1px solid var(--line);
+  border-left: 3px solid rgba(255, 255, 255, 0.55);
+  border-radius: 6px;
+}
